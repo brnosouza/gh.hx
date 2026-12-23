@@ -1,4 +1,5 @@
 (require-builtin steel/process)
+(require-builtin steel/ports)
 (require-builtin steel/filesystem)
 (require "steel/result")
 (require "helix/misc.scm")
@@ -36,16 +37,30 @@
         (file-dir file)
         ".")))
 
-;; Run gh in dir, reporting non-zero exits instead of claiming success.
+;; Run gh detached, reporting non-zero exits instead of claiming success.
+;; stdio goes to /dev/null: inherited stdio leaks browser logs into the
+;; editor, and gh waits for the browser process to exit, so waiting on the
+;; main thread froze the editor until the browser closed. Wait in a
+;; background thread instead and report back via callback.
 (define (run-gh-in args label dir)
-  (let ([child (~> (command "gh" args)
-                   (with-current-dir dir)
-                   spawn-process
-                   unwrap-ok)])
-    (let ([code (unwrap-ok (wait child))])
-      (if (and (integer? code) (not (zero? code)))
-          (set-warning! (string-append "gh.hx: gh exited with code " (number->string code)))
-          (set-status! (string-append "gh.hx: " label))))))
+  (spawn-native-thread
+   (lambda ()
+     (define spawned (~> (command "gh" args)
+                         (with-current-dir dir)
+                         (with-stdout (open-output-file "/dev/null" #:exists 'truncate))
+                         (with-stderr (open-output-file "/dev/null" #:exists 'truncate))
+                         (with-stdin (open-input-file "/dev/null"))
+                         spawn-process))
+     (if (Ok? spawned)
+         (let ([code (unwrap-ok (wait (unwrap-ok spawned)))])
+           (enqueue-thread-local-callback
+            (lambda ()
+              (if (and (integer? code) (not (zero? code)))
+                  (set-warning! (string-append "gh.hx: gh exited with code " (number->string code)))
+                  (set-status! (string-append "gh.hx: " label))))))
+         (enqueue-thread-local-callback
+          (lambda ()
+            (set-warning! "gh.hx: failed to spawn gh")))))))
 
 (define (run-gh args label)
   (run-gh-in args label (current-dir)))
