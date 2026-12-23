@@ -1,5 +1,6 @@
 (require-builtin steel/process)
 (require-builtin steel/filesystem)
+(require "steel/result")
 (require "helix/misc.scm")
 (require (prefix-in helix.static. "helix/static.scm"))
 (require "gh.hx/cogs/gh-core.scm")
@@ -22,20 +23,38 @@
 (define (current-file)
   (helix.static.cx->current-file))
 
+(define (file-dir file)
+  ;; parent-name returns "" for a bare filename; gh needs a real dir.
+  (let ([dir (parent-name file)])
+    (if (string=? dir "")
+        "."
+        dir)))
+
 (define (current-dir)
   (let ([file (current-file)])
     (if file
-        (parent-name file)
+        (file-dir file)
         ".")))
 
+;; Run gh in dir, reporting non-zero exits instead of claiming success.
+(define (run-gh-in args label dir)
+  (let ([child (~> (command "gh" args)
+                   (with-current-dir dir)
+                   spawn-process
+                   unwrap-ok)])
+    (let ([code (unwrap-ok (wait child))])
+      (if (and (integer? code) (not (zero? code)))
+          (set-warning! (string-append "gh.hx: gh exited with code " (number->string code)))
+          (set-status! (string-append "gh.hx: " label))))))
+
 (define (run-gh args label)
-  (let* ([child (~> (command "gh" args)
-                    (with-current-dir (current-dir))
-                    with-stdout-piped
-                    spawn-process
-                    unwrap-ok)])
-    (unwrap-ok (wait->stdout child))
-    (set-status! (string-append "gh.hx: " label))))
+  (run-gh-in args label (current-dir)))
+
+;; gh browse resolves a relative path against the cwd's repo-relative
+;; location, so pass the basename and run from the file's directory.
+;; Passing the absolute path from cx->current-file breaks the URL.
+(define (run-gh-file args label file)
+  (run-gh-in args label (file-dir file)))
 
 ;;@doc
 ;; Open the current repository on GitHub.
@@ -47,20 +66,28 @@
 (define (github_browse_file)
   (let ([file (current-file)])
     (if file
-        (run-gh (list "browse" (github-file-target file)) "opened file")
+        (run-gh-file (list "browse" (github-file-target (file-name file))) "opened file" file)
         (set-warning! "gh.hx: focused buffer has no file"))))
 
 ;;@doc
 ;; Open the focused file at the cursor line on GitHub.
+;; get-current-line-number is 0-based; gh browse file:line is 1-based.
 (define (github_browse_file_at_line)
-  (set-warning! "gh.hx: bind this to \":sh gh browse %{buffer_name}:%{cursor_line}\""))
+  (let ([file (current-file)])
+    (if file
+        (run-gh-file (list "browse"
+                            (github-file-line-target (file-name file)
+                                                     (+ (helix.static.get-current-line-number) 1)))
+                     "opened file at line"
+                     file)
+        (set-warning! "gh.hx: focused buffer has no file"))))
 
 ;;@doc
 ;; Open the focused file's blame view on GitHub.
 (define (github_browse_file_blame)
   (let ([file (current-file)])
     (if file
-        (run-gh (list "browse" (github-file-target file) "--blame") "opened file blame")
+        (run-gh-file (list "browse" (github-file-target (file-name file)) "--blame") "opened file blame" file)
         (set-warning! "gh.hx: focused buffer has no file"))))
 
 ;;@doc
